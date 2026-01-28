@@ -1,6 +1,7 @@
 import asyncio
 import websockets
 import json
+import signal
 from datasketch import MinHash, MinHashLSH
 import time
 
@@ -8,14 +9,15 @@ uri = "wss://jetstream2.us-east.bsky.network/subscribe?wantedCollections=app.bsk
 lsh = MinHashLSH(threshold=0.5, num_perm=256)
 text_store = {}
 
+shutdown_event = asyncio.Event()
+
 async def connect_with_retry(max_retries=5, base_delay=1, max_delay=30, connect_timeout=10):
-    """Connect with exponential backoff retry logic."""
     last_exception = None
     
     for attempt in range(max_retries):
         try:
             print(f"Connection attempt {attempt + 1}/{max_retries}")
-            async with asyncio.timeout(connect_timeout):  # Python 3.11+
+            async with asyncio.timeout(connect_timeout):
                 websocket = await websockets.connect(uri)
             print("Connected successfully")
             return websocket
@@ -33,15 +35,18 @@ async def connect_with_retry(max_retries=5, base_delay=1, max_delay=30, connect_
     raise Exception(f"Failed to connect after {max_retries} attempts: {last_exception}")
 
 async def listen_to_websocket():
-    while True:
+    while True and not shutdown_event.is_set():
+        websocket = None
         try:
             websocket = await connect_with_retry()
             
-            while True:
+            while True and not shutdown_event.is_set():
                 try:
                     message = await asyncio.wait_for(websocket.recv(), timeout=30)
+                    if shutdown_event.is_set():
+                        break
+                        
                     data = json.loads(message)
-                    
                     commit = data.get('commit', {})
                     if not commit:
                         continue
@@ -75,7 +80,6 @@ async def listen_to_websocket():
                     text_store[post_id] = payload
                     
                 except asyncio.TimeoutError:
-                    print("Receive timeout - keeping connection alive")
                     continue
                 except websockets.ConnectionClosed:
                     print("Connection closed by server")
@@ -83,6 +87,28 @@ async def listen_to_websocket():
                     
         except Exception as e:
             print(f"Fatal error: {e}")
-            await asyncio.sleep(5)
+            if not shutdown_event.is_set():
+                await asyncio.sleep(5)
+        finally:
+            if websocket:
+                try:
+                    await websocket.close()
+                    print("WebSocket closed cleanly")
+                except:
+                    pass
 
-asyncio.run(listen_to_websocket())  
+def signal_handler():
+    print("\nShutting down gracefully...")
+    shutdown_event.set()
+
+async def main():
+    loop = asyncio.get_running_loop()
+    signal.signal(signal.SIGINT, lambda *args: shutdown_event.set())
+    
+    try:
+        await listen_to_websocket()
+    finally:
+        print("Shutdown complete")
+
+if __name__ == "__main__":
+    asyncio.run(main())
