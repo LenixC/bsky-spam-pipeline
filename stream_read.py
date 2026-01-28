@@ -4,11 +4,26 @@ import json
 import signal
 from datasketch import MinHash, MinHashLSH
 import time
+from collections import Counter
+import logging
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(message)s',
+    handlers=[
+        logging.FileHandler('stats.log'),
+        logging.StreamHandler()
+    ]
+)
+logger = logging.getLogger(__name__)
 
 uri = "wss://jetstream2.us-east.bsky.network/subscribe?wantedCollections=app.bsky.feed.post"
 lsh = MinHashLSH(threshold=0.5, num_perm=256)
 text_store = {}
 seen_posts = set()
+stats = Counter()
+start_time = time.time()
+last_stats_time = time.time()
 
 shutdown_event = asyncio.Event()
 
@@ -36,6 +51,7 @@ async def connect_with_retry(max_retries=5, base_delay=1, max_delay=30, connect_
     raise Exception(f"Failed to connect after {max_retries} attempts: {last_exception}")
 
 async def listen_to_websocket():
+    global last_stats_time
     while True and not shutdown_event.is_set():
         websocket = None
         try:
@@ -81,12 +97,23 @@ async def listen_to_websocket():
                     
                     duplicates = lsh.query(m)
                     if duplicates:
+                        stats['duplicates_found'] += 1
                         print(f"DUPLICATE FOUND: {post_id} - {payload} matches:")
                         for dup_id in duplicates:
                             print(f" - {dup_id}: {text_store.get(dup_id, 'Text not found')}")
                     
                     lsh.insert(post_id, m)
                     text_store[post_id] = payload
+                    stats['total_posts'] += 1
+                    
+                    current_time = time.time()
+                    if stats['total_posts'] % 1000 == 0 or (current_time - last_stats_time) >= 30:
+                        elapsed = current_time - start_time
+                        rate = stats['total_posts'] / elapsed if elapsed > 0 else 0
+                        dup_rate = (stats['duplicates_found'] / stats['total_posts'] * 100) if stats['total_posts'] > 0 else 0
+                        mem_posts = len(text_store)
+                        logger.info(f"[STATS] Posts: {stats['total_posts']} | Rate: {rate:.1f}/sec | Dups: {stats['duplicates_found']} ({dup_rate:.2f}%) | Memory: {mem_posts} posts")
+                        last_stats_time = current_time
                     
                 except asyncio.TimeoutError:
                     continue
@@ -117,6 +144,8 @@ async def main():
     try:
         await listen_to_websocket()
     finally:
+        elapsed = time.time() - start_time
+        logger.info(f"[FINAL STATS] Total runtime: {elapsed:.1f}s | Posts: {stats['total_posts']} | Duplicates: {stats['duplicates_found']} | Avg rate: {stats['total_posts']/elapsed:.1f}/sec")
         print("Shutdown complete")
 
 if __name__ == "__main__":
