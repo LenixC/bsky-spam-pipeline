@@ -63,6 +63,9 @@ async def listen_to_websocket():
                     payload = record.get('text')
                     if not payload:
                         continue
+
+                    if ': Feed: "' in payload:
+                        continue
                         
                     post_id = f"{data.get('did')}:{commit.get('rkey')}"
                     
