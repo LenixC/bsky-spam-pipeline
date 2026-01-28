@@ -8,6 +8,7 @@ import time
 uri = "wss://jetstream2.us-east.bsky.network/subscribe?wantedCollections=app.bsky.feed.post"
 lsh = MinHashLSH(threshold=0.5, num_perm=256)
 text_store = {}
+seen_posts = set()
 
 shutdown_event = asyncio.Event()
 
@@ -68,6 +69,11 @@ async def listen_to_websocket():
                         continue
                         
                     post_id = f"{data.get('did')}:{commit.get('rkey')}"
+                    
+                    if post_id in seen_posts:
+                        continue
+                    
+                    seen_posts.add(post_id)
                     
                     m = MinHash(num_perm=256)
                     for word in payload.split():
