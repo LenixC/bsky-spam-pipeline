@@ -6,6 +6,7 @@ from datasketch import MinHash, MinHashLSH
 import time
 from collections import Counter
 import logging
+import redis
 
 logging.basicConfig(
     level=logging.INFO,
@@ -18,7 +19,19 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 uri = "wss://jetstream2.us-east.bsky.network/subscribe?wantedCollections=app.bsky.feed.post"
-lsh = MinHashLSH(threshold=0.5, num_perm=256)
+
+WINDOW_HOURS = 6  
+redis_client = redis.Redis(host='localhost', port=6379, decode_responses=False)
+
+lsh = MinHashLSH(
+    threshold=0.8, 
+    num_perm=256,
+    storage_config={
+        'type': 'redis',
+        'redis': {'host': 'localhost', 'port': 6379}
+    }
+)
+
 text_store = {}
 seen_posts = set()
 stats = Counter()
@@ -59,7 +72,7 @@ async def listen_to_websocket():
             
             while True and not shutdown_event.is_set():
                 try:
-                    message = await asyncio.wait_for(websocket.recv(), timeout=30)
+                    message = await asyncio.wait_for(websocket.recv(), timeout=5)
                     if shutdown_event.is_set():
                         break
                         
@@ -100,10 +113,16 @@ async def listen_to_websocket():
                         stats['duplicates_found'] += 1
                         print(f"DUPLICATE FOUND: {post_id} - {payload} matches:")
                         for dup_id in duplicates:
-                            print(f" - {dup_id}: {text_store.get(dup_id, 'Text not found')}")
+                            dup_text_key = f"text:{dup_id}"
+                            dup_text = redis_client.get(dup_text_key)
+                            dup_text = dup_text.decode('utf-8') if dup_text else 'Text expired/not found'
+                            print(f" - {dup_id}: {dup_text}")
                     
                     lsh.insert(post_id, m)
-                    text_store[post_id] = payload
+                    
+                    text_key = f"text:{post_id}"
+                    redis_client.setex(text_key, WINDOW_HOURS * 3600, payload)
+                    
                     stats['total_posts'] += 1
                     
                     current_time = time.time()
@@ -111,8 +130,8 @@ async def listen_to_websocket():
                         elapsed = current_time - start_time
                         rate = stats['total_posts'] / elapsed if elapsed > 0 else 0
                         dup_rate = (stats['duplicates_found'] / stats['total_posts'] * 100) if stats['total_posts'] > 0 else 0
-                        mem_posts = len(text_store)
-                        logger.info(f"[STATS] Posts: {stats['total_posts']} | Rate: {rate:.1f}/sec | Dups: {stats['duplicates_found']} ({dup_rate:.2f}%) | Memory: {mem_posts} posts")
+                        redis_keys = redis_client.dbsize()
+                        logger.info(f"[STATS] Posts: {stats['total_posts']} | Rate: {rate:.1f}/sec | Dups: {stats['duplicates_found']} ({dup_rate:.2f}%) | Redis keys: {redis_keys}")
                         last_stats_time = current_time
                     
                 except asyncio.TimeoutError:
@@ -128,10 +147,16 @@ async def listen_to_websocket():
         finally:
             if websocket:
                 try:
-                    await websocket.close()
+                    await asyncio.wait_for(websocket.close(), timeout=2)
                     print("WebSocket closed cleanly")
+                except asyncio.TimeoutError:
+                    print("WebSocket close timed out, forcing shutdown")
                 except:
                     pass
+            
+            if shutdown_event.is_set():
+                print("Shutdown requested, exiting reconnect loop")
+                break
 
 def signal_handler():
     print("\nShutting down gracefully...")
@@ -139,10 +164,18 @@ def signal_handler():
 
 async def main():
     loop = asyncio.get_running_loop()
-    signal.signal(signal.SIGINT, lambda *args: shutdown_event.set())
+    
+    def handle_shutdown(signum, frame):
+        print("\nShutdown signal received...")
+        shutdown_event.set()
+    
+    signal.signal(signal.SIGINT, handle_shutdown)
+    signal.signal(signal.SIGTERM, handle_shutdown)
     
     try:
         await listen_to_websocket()
+    except asyncio.CancelledError:
+        print("Task cancelled")
     finally:
         elapsed = time.time() - start_time
         logger.info(f"[FINAL STATS] Total runtime: {elapsed:.1f}s | Posts: {stats['total_posts']} | Duplicates: {stats['duplicates_found']} | Avg rate: {stats['total_posts']/elapsed:.1f}/sec")
