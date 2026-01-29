@@ -5,6 +5,8 @@ import signal
 from datasketch import MinHash, MinHashLSH
 import time
 from collections import Counter
+from duckdb_writer import DuplicateClusterWriter
+from datetime import datetime
 import logging
 import redis
 
@@ -22,6 +24,11 @@ uri = "wss://jetstream2.us-east.bsky.network/subscribe?wantedCollections=app.bsk
 
 WINDOW_HOURS = 6  
 redis_client = redis.Redis(host='localhost', port=6379, decode_responses=False)
+db_writer = DuplicateClusterWriter(
+    db_path="spam_detection.db",
+    batch_size=100,
+    flush_interval=10.0
+)
 
 lsh = MinHashLSH(
     threshold=0.8, 
@@ -94,7 +101,7 @@ async def listen_to_websocket():
                     if not payload:
                         continue
 
-                    if ': Feed: "' in payload:
+                    if 'Feed: "' in payload:
                         continue
                         
                     post_id = f"{data.get('did')}:{commit.get('rkey')}"
@@ -117,6 +124,15 @@ async def listen_to_websocket():
                             dup_text = redis_client.get(dup_text_key)
                             dup_text = dup_text.decode('utf-8') if dup_text else 'Text expired/not found'
                             print(f" - {dup_id}: {dup_text}")
+                        
+                        created_at = datetime.fromisoformat(record.get('createdAt').replace('Z', '+00:00'))
+                        db_writer.add_duplicate_cluster(
+                            post_id=post_id,
+                            user_did=data.get('did'),
+                            post_text=payload,
+                            created_at=created_at,
+                            duplicate_ids=duplicates
+                        )
                     
                     lsh.insert(post_id, m)
                     
@@ -131,6 +147,9 @@ async def listen_to_websocket():
                         rate = stats['total_posts'] / elapsed if elapsed > 0 else 0
                         dup_rate = (stats['duplicates_found'] / stats['total_posts'] * 100) if stats['total_posts'] > 0 else 0
                         redis_keys = redis_client.dbsize()
+                        if await db_writer.should_flush():
+                            flushed = db_writer.flush()
+                            logger.info(f"[DUCKDB] Flushed {flushed} events to database")
                         logger.info(f"[STATS] Posts: {stats['total_posts']} | Rate: {rate:.1f}/sec | Dups: {stats['duplicates_found']} ({dup_rate:.2f}%) | Redis keys: {redis_keys}")
                         last_stats_time = current_time
                     
@@ -177,6 +196,9 @@ async def main():
     except asyncio.CancelledError:
         print("Task cancelled")
     finally:
+        db_writer.flush()
+        db_writer.close()
+        
         elapsed = time.time() - start_time
         logger.info(f"[FINAL STATS] Total runtime: {elapsed:.1f}s | Posts: {stats['total_posts']} | Duplicates: {stats['duplicates_found']} | Avg rate: {stats['total_posts']/elapsed:.1f}/sec")
         print("Shutdown complete")
